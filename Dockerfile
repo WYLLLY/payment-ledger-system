@@ -10,7 +10,8 @@ RUN uv sync --frozen --no-dev --no-editable
 FROM python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 AS runtime
 WORKDIR /app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-RUN /usr/local/bin/python -m pip uninstall --yes pip \
+RUN apk upgrade --no-cache busybox busybox-binsh libcrypto3 libssl3 ssl_client \
+    && /usr/local/bin/python -m pip uninstall --yes pip \
     && rm -rf /usr/local/lib/python3.14/ensurepip \
     && addgroup -S -g 10001 app \
     && adduser -S -D -H -u 10001 -G app app \
