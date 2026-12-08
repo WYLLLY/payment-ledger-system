@@ -7,6 +7,8 @@ FastAPI, SQLAlchemy 2 and Alembic. All funds and the external provider are ficti
 Supports EUR, USD and JPY as integer minor units, without currency conversion.
 This is not a payment processor or a Stripe clone.
 
+See [Product requirements](PRD.md) for scope, acceptance criteria and limitations.
+
 ## Project status
 
 All six approved milestones are implemented and merged into `main`.
