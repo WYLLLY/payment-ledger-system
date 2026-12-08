@@ -12,6 +12,7 @@ from payment_ledger.config import Settings
 from payment_ledger.database import create_database_engine
 from payment_ledger.health import router
 from payment_ledger.observability import RequestLogging, configure_logging
+from payment_ledger.request_body import RequestBodyLimit
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -27,6 +28,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             engine.dispose()
 
     app = FastAPI(title="Payment & Ledger System", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(RequestBodyLimit)
     app.add_middleware(RequestLogging)
     app.state.settings = configuration
     install_error_handlers(app)

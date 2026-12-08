@@ -207,3 +207,24 @@ Python dependencies and the application container.
 local provisioning and smoke commands in `scripts/`; real PostgreSQL tests in
 `tests/integration/`; isolated contracts in `tests/unit/`. `AGENTS.md` and repository
 skills define the contribution workflow. No merge occurs without explicit authorization.
+
+### Private ingress boundary
+
+`compose.yaml` is a local demonstration; published ports bind to loopback.
+For a private topology, apply `compose.private.yaml` after the base file
+(Docker Compose 2.24.4+). This removes host mappings for PostgreSQL, the
+API and the simulator. The overlay is not a public deployment recipe.
+Terminate TLS at a maintained ingress with a trusted certificate. Configure
+the edge to reject HTTP or redirect to HTTPS, enforce a request deadline
+and per-client limits, and route only the API port. Do not publish the
+database, worker or simulator. Leave Uvicorn's proxy header processing off
+unless you can narrowly trust the actual forwarding peers. With it off,
+app auth quotas see the direct peer, so apply real client limits at the
+trusted edge and account for the shared-peer limit.
+
+The API rejects HTTP bodies above 64 KiB before JSON decoding, including
+requests arriving in multiple chunks; it has no file-upload endpoint.
+The existing authentication and financial operation quotas are separate
+from edge-wide rate limiting. Before opening public access, verify
+the resolved service topology, certificate/redirect, edge limits and
+secret rotation in the target environment.
