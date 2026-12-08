@@ -1,0 +1,9 @@
+# Optional topology overlay. Route a managed TLS edge to api:8000 on a
+# trusted ingress network; never change these resets to published ports.
+services:
+  db:
+    ports: !reset []
+  api:
+    ports: !reset []
+  provider:
+    ports: !reset []
