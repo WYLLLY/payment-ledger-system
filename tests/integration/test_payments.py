@@ -26,7 +26,7 @@ from payment_ledger.database import create_database_engine
 from payment_ledger.main import create_app
 from payment_ledger.payments import service, worker
 from payment_ledger.payments.provider import ProviderClient, ProviderRequest
-from payment_ledger.payments.schemas import PaymentRequest
+from payment_ledger.payments.schemas import PaymentRequest, PaymentResponse
 from payment_ledger.payments.simulator import Mode, ProviderStore, create_simulator
 from payment_ledger.transfers.service import StoredResponse
 from scripts.seed_demo import provision_dev_role
@@ -911,8 +911,11 @@ def test_payment_cursor_survives_an_insert_between_pages(scenario: Scenario) -> 
         headers={**scenario.bob_headers, "Idempotency-Key": "cursor-bob"},
     )
     assert other_payment.status_code == 202
-    assert scenario.client.get("/payments", headers=scenario.bob_headers).json() == [
-        other_payment.json()
+    other_page = scenario.client.get("/payments", headers=scenario.bob_headers)
+    assert other_page.status_code == 200
+    # The stored POST and the model-serialized GET can spell the same UTC instant differently.
+    assert [PaymentResponse.model_validate(row) for row in other_page.json()] == [
+        PaymentResponse.model_validate(other_payment.json())
     ]
     older = post(scenario, "cursor-first")
     newer = post(scenario, "cursor-second")
