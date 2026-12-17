@@ -69,14 +69,21 @@ def get_payment(engine: Engine, owner: UUID, payment_id: UUID) -> PaymentRespons
         return PaymentResponse.model_validate(row)
 
 
-def list_payments(engine: Engine, owner: UUID, limit: int, offset: int) -> list[PaymentResponse]:
+def list_payments(
+    engine: Engine, owner: UUID, limit: int, offset: int, *, before_id: UUID | None = None
+) -> list[PaymentResponse]:
+    query = PAYMENT_SELECT
+    if before_id is not None:
+        query += (
+            " AND (created_at,id) < (SELECT created_at,id FROM payment.payments"
+            " WHERE user_id=:owner AND id=:before_id)"
+        )
+    query += " ORDER BY created_at DESC,id DESC LIMIT :limit OFFSET :offset"
     with engine.connect() as connection:
         return [
             PaymentResponse.model_validate(row)
             for row in connection.execute(
-                text(
-                    PAYMENT_SELECT + " ORDER BY created_at DESC,id DESC LIMIT :limit OFFSET :offset"
-                ),
-                {"owner": owner, "limit": limit, "offset": offset},
+                text(query),
+                {"owner": owner, "limit": limit, "offset": offset, "before_id": before_id},
             ).mappings()
         ]

@@ -134,3 +134,15 @@ locked runtime dependencies and built application image. The local demonstration
 a fictitious provider and leaves production load, physical power loss and backup restoration
 unqualified. Reconciliation detects discrepancies and preserves financial history. Privileged
 schema changes remain outside the application trust boundary.
+
+For `GET /payments` and `GET /transfers`, carry the last returned ID as `before_id` and leave
+`offset` at zero. The cursor selects earlier rows by `(created_at, id)` within the
+authenticated owner. An unknown or foreign cursor yields an empty page. Each
+request sees the current database state, with newly inserted rows above the
+cursor appearing when the client starts a fresh traversal. Existing offset
+clients retain their original live-list behavior.
+
+Wallet ledger history accepts the last row’s `journal_id` and `account_id` as
+`before_journal_id` and `before_account_id`. Send both to continue inside a journal
+that has two entries for the wallet. The server verifies that the anchor belongs
+to the same wallet.

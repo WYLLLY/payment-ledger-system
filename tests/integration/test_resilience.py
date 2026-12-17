@@ -5,12 +5,13 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from time import monotonic
 from typing import cast
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from psycopg.errors import CheckViolation, InsufficientPrivilege, InvalidParameterValue
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, event, text
@@ -26,7 +27,16 @@ from scripts.provision_operator import provision_operator
 
 from .conftest import Database
 from .test_ledger import assert_clean
-from .test_payments import amounts, counts, live_provider, make_due, payload, post, provider_request
+from .test_payments import (
+    amounts,
+    counts,
+    live_provider,
+    make_due,
+    payload,
+    post,
+    provider_request,
+    serve_provider,
+)
 from .test_payments import payment_scenario as payment_scenario
 from .test_payments import worker_engine as worker_engine
 from .test_transfers import Scenario
@@ -325,6 +335,37 @@ def test_external_report_pagination_and_no_http_transaction(
         assert second["complete"] is True and second["checked"] == 1
         assert second["findings"][0]["issue"] == "unresolved_reservation"
     assert amounts(scenario) == (98000, 2000, 0)
+
+
+def test_external_page_reuses_connection_and_resumes_after_deadline(
+    scenario: Scenario, operator_engine: Engine
+) -> None:
+    ids = sorted(UUID(str(post(scenario, f"page-{n}")["id"])) for n in range(3))
+    app = FastAPI()
+    peer_ports: list[int] = []
+    stall = True
+
+    @app.get("/payments/{key}", status_code=404)
+    async def lookup(key: str, request: Request) -> dict[str, str]:
+        assert request.client is not None
+        peer_ports.append(request.client.port)
+        if stall and key == f"payment:{ids[2]}":
+            await asyncio.sleep(2)
+        return {"detail": "Payment not found"}
+
+    with serve_provider(app, timeout=3) as provider:
+        started = monotonic()
+        report = ops.reconcile_external(operator_engine, provider, page_timeout=0.6)
+        assert monotonic() - started < 1.5
+        assert report["checked"] == 2 and not report["complete"]
+        assert report["next_cursor"] == str(ids[1])
+        assert len(peer_ports) == 3 and len(set(peer_ports)) == 1
+        stall = False
+        resumed = ops.reconcile_external(operator_engine, provider, after=ids[1])
+        assert resumed["checked"] == 1 and resumed["complete"]
+        assert resumed["findings"] == [
+            {"issue": "unresolved_reservation", "reference": str(ids[2])}
+        ]
 
 
 @pytest.mark.parametrize("role", ["payment_app", "payment_worker", "payment_operator"])

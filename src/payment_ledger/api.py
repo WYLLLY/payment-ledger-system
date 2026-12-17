@@ -4,10 +4,11 @@ from typing import Annotated, cast
 from uuid import UUID
 
 from argon2.exceptions import InvalidHashError, VerificationError
-from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -34,6 +35,39 @@ from payment_ledger.schemas import (
 )
 from payment_ledger.transfers import service as transfers
 from payment_ledger.transfers.schemas import TransferRequest, TransferResponse
+
+
+class ApiError(BaseModel):
+    detail: str
+
+
+class InvalidRequestField(BaseModel):
+    loc: list[str]
+    type: str
+    msg: str
+
+
+class RequestValidationFailure(BaseModel):
+    detail: list[InvalidRequestField]
+
+
+FINANCIAL_ERRORS: dict[int | str, dict[str, object]] = {
+    401: {"model": ApiError, "description": "Invalid credentials or session"},
+    404: {"model": ApiError, "description": "Resource not found"},
+    409: {"model": ApiError, "description": "Key conflict or financial constraint"},
+    413: {"model": ApiError, "description": "Payload too large"},
+    422: {
+        "model": ApiError | RequestValidationFailure,
+        "description": "Invalid request fields or incompatible currency",
+    },
+    429: {
+        "model": ApiError,
+        "description": "Financial request rate exceeded",
+        "headers": {"Retry-After": {"schema": {"type": "integer", "minimum": 0}}},
+    },
+    503: {"model": ApiError, "description": "Service temporarily unavailable"},
+}
+
 
 router = APIRouter()
 EngineDependency = Annotated[Engine, Depends(get_database_engine)]
@@ -129,18 +163,24 @@ def wallet_history(
     engine: EngineDependency,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    before_journal_id: UUID | None = None,
+    before_account_id: UUID | None = None,
 ) -> list[HistoryEntry]:
-    return history(engine, user.id, wallet_id, limit, offset)
+    if (before_journal_id is None) != (before_account_id is None):
+        raise HTTPException(422, "Send both ledger cursor IDs")
+    before = (
+        (before_journal_id, before_account_id)
+        if before_journal_id is not None and before_account_id is not None
+        else None
+    )
+    return history(engine, user.id, wallet_id, limit, offset, before=before)
 
 
 @router.post(
     "/transfers",
     status_code=201,
     response_model=TransferResponse,
-    responses={
-        404: {"description": "Resource not found"},
-        409: {"description": "Key conflict or insufficient funds"},
-    },
+    responses=FINANCIAL_ERRORS,
 )
 def create_transfer(
     request: TransferRequest,
@@ -176,11 +216,16 @@ def list_transfers(
     engine: EngineDependency,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    before_id: Annotated[
+        UUID | None, Query(description="Continue below the last transfer ID")
+    ] = None,
 ) -> list[TransferResponse]:
-    return transfers.list_transfers(engine, user.id, limit, offset)
+    return transfers.list_transfers(engine, user.id, limit, offset, before_id=before_id)
 
 
-@router.post("/payments", status_code=202, response_model=PaymentResponse)
+@router.post(
+    "/payments", status_code=202, response_model=PaymentResponse, responses=FINANCIAL_ERRORS
+)
 def create_payment(
     request: PaymentRequest,
     user: UserDependency,
@@ -217,8 +262,11 @@ def list_payments(
     engine: EngineDependency,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0, le=1000000)] = 0,
+    before_id: Annotated[
+        UUID | None, Query(description="Continue below the last payment ID")
+    ] = None,
 ) -> list[PaymentResponse]:
-    return payments.list_payments(engine, user.id, limit, offset)
+    return payments.list_payments(engine, user.id, limit, offset, before_id=before_id)
 
 
 def install_error_handlers(app: FastAPI) -> None:

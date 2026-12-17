@@ -24,6 +24,7 @@ class OperatorSettings(BaseSettings):
     db_password: SecretStr = Field(min_length=1)
     provider_url: str = "http://127.0.0.1:8001"
     http_timeout: float = Field(default=3, gt=0, le=10)
+    page_timeout: float = Field(default=service.DEFAULT_PAGE_TIMEOUT, gt=0, le=300)
 
 
 def create_operator_engine(settings: OperatorSettings) -> Engine:
@@ -83,7 +84,11 @@ def run(
         elif args.command == "reconcile":
             report = dict(service.snapshot(engine))
             external = service.reconcile_external(
-                engine, provider, after=args.after, limit=args.limit
+                engine,
+                provider,
+                after=args.after,
+                limit=args.limit,
+                page_timeout=settings.page_timeout,
             )
             report["external"] = external
             status = int(bool(report["issues"] or external["findings"] or not external["complete"]))

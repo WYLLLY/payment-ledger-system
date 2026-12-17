@@ -833,6 +833,40 @@ def test_claim_skips_index_range_of_deferred_payments(scenario: Scenario) -> Non
         assert row == (0,), "an empty due range must avoid fetching future outbox rows"
 
 
+def test_default_claim_plan_with_many_deferred_payments(scenario: Scenario) -> None:
+    due = UUID(str(post(scenario)["id"]))
+    with scenario.database.connect(user="payment_migrator") as connection:
+        connection.execute(
+            """
+            SELECT payment.create_payment(%s, 'deferred-plan-' || n, %s, 'merchant-1', 1, 'EUR')
+            FROM generate_series(1, 2000) AS n
+            """,
+            (scenario.alice, scenario.source),
+        )
+        connection.execute(
+            "UPDATE payment.payment_outbox SET next_attempt_at=now()+interval '1 hour' "
+            "WHERE payment_id<>%s",
+            (due,),
+        )
+        connection.execute("ANALYZE payment.payment_outbox")
+        # Observe the plan for the candidate selection in claim_payment with default settings.
+        explanation = connection.execute(
+            """
+            EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+            SELECT * FROM payment.payment_outbox q WHERE NOT q.done
+              AND q.next_attempt_at<=statement_timestamp()
+              AND (q.lease_until IS NULL OR q.lease_until<=clock_timestamp())
+              ORDER BY q.next_attempt_at,q.payment_id FOR UPDATE SKIP LOCKED LIMIT 1
+            """
+        ).fetchall()
+    with scenario.database.connect(user="postgres") as connection:
+        connection.execute("SET LOCAL ROLE payment_worker")
+        assert connection.execute(
+            "SELECT payment_id FROM payment.claim_payment(30)"
+        ).fetchall() == [(due,)]
+    print("\n".join(str(line) for (line,) in explanation))
+
+
 def test_worker_provider_deadline_preserves_reservation_and_next_claim(
     scenario: Scenario, worker_engine: Engine, tmp_path: Path
 ) -> None:
@@ -867,3 +901,55 @@ def test_worker_provider_deadline_preserves_reservation_and_next_claim(
     assert payment_state(scenario, second["id"]) == "succeeded"
     assert amounts(scenario) == (98000, 1000, 1000)
     assert_clean(scenario.database)
+
+
+def test_payment_cursor_survives_an_insert_between_pages(scenario: Scenario) -> None:
+    opening(scenario.database, scenario.bob, scenario.destination)
+    other_payment = scenario.client.post(
+        "/payments",
+        json={**payload(scenario), "wallet_id": str(scenario.destination)},
+        headers={**scenario.bob_headers, "Idempotency-Key": "cursor-bob"},
+    )
+    assert other_payment.status_code == 202
+    assert scenario.client.get("/payments", headers=scenario.bob_headers).json() == [
+        other_payment.json()
+    ]
+    older = post(scenario, "cursor-first")
+    newer = post(scenario, "cursor-second")
+    first = scenario.client.get("/payments?limit=1", headers=scenario.alice_headers)
+    assert first.status_code == 200 and first.json()[0]["id"] == newer["id"]
+
+    post(scenario, "cursor-third")
+    second = scenario.client.get(
+        "/payments",
+        params={"limit": 1, "before_id": str(newer["id"])},
+        headers=scenario.alice_headers,
+    )
+    assert second.status_code == 200 and [row["id"] for row in second.json()] == [older["id"]]
+
+    foreign = scenario.client.get(
+        "/payments", params={"before_id": str(newer["id"])}, headers=scenario.bob_headers
+    )
+    assert foreign.status_code == 200 and foreign.json() == []
+    unknown = scenario.client.get(
+        "/payments", params={"before_id": str(uuid4())}, headers=scenario.bob_headers
+    )
+    assert unknown.status_code == 200 and unknown.json() == []
+
+
+def test_ledger_cursor_continues_between_entries_in_a_journal(scenario: Scenario) -> None:
+    post(scenario, "ledger-first")
+    url = f"/wallets/{scenario.source}/ledger"
+    older = scenario.client.get(url, headers=scenario.alice_headers).json()
+    assert older[0]["journal_id"] == older[1]["journal_id"]
+    post(scenario, "ledger-second")
+    page = scenario.client.get(
+        url,
+        params={
+            "limit": 1,
+            "before_journal_id": older[0]["journal_id"],
+            "before_account_id": older[0]["account_id"],
+        },
+        headers=scenario.alice_headers,
+    )
+    assert page.status_code == 200 and page.json() == [older[1]]

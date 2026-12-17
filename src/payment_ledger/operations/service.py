@@ -1,5 +1,8 @@
 """Snapshot diagnostics and audited scheduling; only the worker finalizes payments."""
 
+from contextlib import nullcontext
+from math import isfinite
+from time import monotonic
 from typing import Literal, Protocol, TypedDict
 from uuid import UUID
 
@@ -36,6 +39,9 @@ class ExternalReport(TypedDict):
 
 class LookupProvider(Protocol):
     def lookup(self, payment: ProviderRequest) -> Outcome: ...
+
+
+DEFAULT_PAGE_TIMEOUT = 15.0
 
 
 METRICS_SQL = """
@@ -157,10 +163,18 @@ def lookup(
 
 
 def reconcile_external(
-    engine: Engine, provider: LookupProvider, *, after: UUID | None = None, limit: int = 100
+    engine: Engine,
+    provider: LookupProvider,
+    *,
+    after: UUID | None = None,
+    limit: int = 100,
+    page_timeout: float = DEFAULT_PAGE_TIMEOUT,
 ) -> ExternalReport:
     if not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
+    if not isfinite(page_timeout) or not 0 < page_timeout <= 300:
+        raise ValueError("page timeout must be greater than 0 and at most 300 seconds")
+    deadline = monotonic() + page_timeout
     with engine.connect() as connection:
         rows = list(
             connection.execute(
@@ -174,33 +188,57 @@ def reconcile_external(
             ).mappings()
         )
     findings: list[Issue] = []
-    for row in rows[:limit]:
-        payment = ProviderRequest.model_validate({k: row[k] for k in ProviderRequest.model_fields})
-        outcome = provider.lookup(payment)
-        # No database transaction or lock spans HTTP. Concurrent progress is inconclusive,
-        # not evidence of corruption; repeat this page after workers finish.
-        with engine.connect() as connection:
-            current = connection.execute(
-                text("SELECT state,updated_at FROM payment.payments WHERE id=:id"),
-                {"id": payment.payment_id},
-            ).one()
-        issue = None
-        if current.state != row["state"] or current.updated_at != row["updated_at"]:
-            issue = "concurrent_progress"
-        elif outcome == "unknown":
-            issue = "provider_unavailable"
-        elif row["state"] in ("succeeded", "failed"):
-            if outcome != row["state"]:
-                issue = "provider_mismatch"
-        elif outcome in ("succeeded", "failed"):
-            issue = "awaiting_finalization"
-        else:
-            issue = "unresolved_reservation"
-        if issue:
-            findings.append({"issue": issue, "reference": str(payment.payment_id)})
+    checked = 0
+    cursor = after
+
+    def standalone(payment: ProviderRequest, remaining: float) -> Outcome:
+        return provider.lookup(payment)
+
+    session = (
+        provider.lookup_session()
+        if isinstance(provider, ProviderClient)
+        else nullcontext(standalone)
+    )
+    with session as check:
+        for row in rows[:limit]:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            payment = ProviderRequest.model_validate(
+                {key: row[key] for key in ProviderRequest.model_fields}
+            )
+            try:
+                outcome = check(payment, remaining)
+            except TimeoutError:
+                break
+            # Perform the consistency read only after the external lookup.
+            with engine.connect() as connection:
+                current = connection.execute(
+                    text("SELECT state,updated_at FROM payment.payments WHERE id=:id"),
+                    {"id": payment.payment_id},
+                ).one()
+            if monotonic() >= deadline:
+                break
+            changed = current.state != row["state"] or current.updated_at != row["updated_at"]
+            issue = "concurrent_progress" if changed else _outcome_issue(row["state"], outcome)
+            if issue:
+                findings.append({"issue": issue, "reference": str(payment.payment_id)})
+            checked += 1
+            cursor = payment.payment_id
+    complete = checked == len(rows)
     return {
         "findings": findings,
-        "checked": min(len(rows), limit),
-        "complete": len(rows) <= limit,
-        "next_cursor": str(rows[limit - 1]["payment_id"]) if len(rows) > limit else None,
+        "checked": checked,
+        "complete": complete,
+        "next_cursor": None if complete or cursor is None else str(cursor),
     }
+
+
+def _outcome_issue(state: str, outcome: Outcome) -> str | None:
+    if outcome == "unknown":
+        return "provider_unavailable"
+    if state in ("succeeded", "failed"):
+        return None if outcome == state else "provider_mismatch"
+    if outcome in ("succeeded", "failed"):
+        return "awaiting_finalization"
+    return "unresolved_reservation"

@@ -21,7 +21,13 @@ class HistoryEntry(BaseModel):
 
 
 def history(
-    engine: Engine, user_id: UUID, wallet_id: UUID, limit: int, offset: int
+    engine: Engine,
+    user_id: UUID,
+    wallet_id: UUID,
+    limit: int,
+    offset: int,
+    *,
+    before: tuple[UUID, UUID] | None = None,
 ) -> list[HistoryEntry]:
     with engine.connect() as connection:
         if not connection.scalar(
@@ -29,17 +35,30 @@ def history(
             {"wallet": wallet_id, "owner": user_id},
         ):
             raise ResourceNotFound
-        rows = connection.execute(
-            text("""
-                SELECT e.journal_id, e.account_id, a.account_kind, j.kind,
-                       e.currency, e.amount_minor, j.created_at
-                FROM payment.ledger_entries e
-                JOIN payment.ledger_journals j ON j.id = e.journal_id
-                JOIN payment.ledger_accounts a ON a.id = e.account_id
-                WHERE a.wallet_id = :wallet
-                ORDER BY j.created_at DESC, j.id DESC, a.id
-                LIMIT :limit OFFSET :offset
-            """),
-            {"wallet": wallet_id, "limit": limit, "offset": offset},
-        )
-        return [HistoryEntry.model_validate(row) for row in rows.mappings()]
+        query = """
+            SELECT e.journal_id, e.account_id, a.account_kind, j.kind,
+                   e.currency, e.amount_minor, j.created_at
+            FROM payment.ledger_entries e
+            JOIN payment.ledger_journals j ON j.id = e.journal_id
+            JOIN payment.ledger_accounts a ON a.id = e.account_id
+            WHERE a.wallet_id = :wallet
+        """
+        parameters: dict[str, UUID | int] = {"wallet": wallet_id, "limit": limit, "offset": offset}
+        if before is not None:
+            query += """
+                AND EXISTS (
+                    SELECT 1 FROM payment.ledger_entries anchor
+                    JOIN payment.ledger_journals prior ON prior.id = anchor.journal_id
+                    JOIN payment.ledger_accounts account ON account.id = anchor.account_id
+                    WHERE account.wallet_id=:wallet
+                      AND anchor.journal_id=:anchor_journal AND anchor.account_id=:anchor_account
+                      AND ((j.created_at, j.id) < (prior.created_at, prior.id)
+                           OR (j.id=prior.id AND e.account_id>anchor.account_id))
+                )
+            """
+            parameters.update(anchor_journal=before[0], anchor_account=before[1])
+        query += " ORDER BY j.created_at DESC, j.id DESC, a.id LIMIT :limit OFFSET :offset"
+        return [
+            HistoryEntry.model_validate(row)
+            for row in connection.execute(text(query), parameters).mappings()
+        ]

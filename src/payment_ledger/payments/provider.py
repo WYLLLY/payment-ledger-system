@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
@@ -44,19 +46,38 @@ class ProviderClient:
         return asyncio.run(self.submit_async(payment))
 
     async def lookup_async(self, payment: ProviderRequest) -> Outcome:
-        return await self._request(payment, submit=False)
+        async with httpx2.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+            return await self._request(client, payment, submit=False)
 
     async def submit_async(self, payment: ProviderRequest) -> Outcome:
-        return await self._request(payment, submit=True)
+        async with httpx2.AsyncClient(timeout=self.timeout, trust_env=False) as client:
+            return await self._request(client, payment, submit=True)
 
-    async def _request(self, payment: ProviderRequest, *, submit: bool) -> Outcome:
+    @contextmanager
+    def lookup_session(self) -> Iterator[Callable[[ProviderRequest, float], Outcome]]:
+        """Reuse the operator's HTTP connection throughout one reconciliation page."""
+        with asyncio.Runner() as runner:
+            client = httpx2.AsyncClient(timeout=self.timeout, trust_env=False)
+
+            async def lookup(payment: ProviderRequest, remaining: float) -> Outcome:
+                # The outer timeout interrupts the page without marking this item checked.
+                async with asyncio.timeout(remaining):
+                    return await self._request(client, payment, submit=False)
+
+            try:
+                yield lambda payment, remaining: runner.run(lookup(payment, remaining))
+            finally:
+                runner.run(client.aclose())
+
+    async def _request(
+        self, client: httpx2.AsyncClient, payment: ProviderRequest, *, submit: bool
+    ) -> Outcome:
         url = self.base_url.rstrip("/") + "/payments"
         if not submit:
             url += "/" + payment.provider_key
         try:
             async with (
                 asyncio.timeout(self.timeout),
-                httpx2.AsyncClient(timeout=self.timeout, trust_env=False) as client,
                 client.stream(
                     "POST" if submit else "GET",
                     url,

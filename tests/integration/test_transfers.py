@@ -638,3 +638,17 @@ def test_transfers_preserve_each_supported_currency(database: Database, currency
     finally:
         engine.dispose()
     assert_clean(database)
+
+
+def test_transfer_cursor_excludes_newer_rows(scenario: Scenario) -> None:
+    assert scenario.post("transfer-old")[0] == 201
+    assert scenario.post("transfer-anchor")[0] == 201
+    before = scenario.client.get("/transfers", headers=scenario.alice_headers).json()
+    assert len(before) == 2
+    assert scenario.post("transfer-new")[0] == 201
+    next_page = scenario.client.get(
+        "/transfers",
+        params={"before_id": before[0]["id"], "limit": 1},
+        headers=scenario.alice_headers,
+    )
+    assert next_page.status_code == 200 and next_page.json() == [before[1]]
