@@ -48,9 +48,13 @@ reservation/terminal account pairs, payment/outbox agreement and reserved balanc
 unresolved payments in **one PostgreSQL snapshot**. It then checks remote identities and
 terminal outcomes outside database transactions. It does not mutate payments or the ledger.
 
-The external pass checks at most `--limit` payments (1–1000). If `complete` is false, repeat
-with `--after NEXT_CURSOR`; preserve every page's findings. A page marked complete means
-it reached the end of that page's observed data, not a globally atomic external snapshot.
+The external pass checks at most `--limit` payments (1–1000) and reuses its HTTP connection.
+`OPERATOR_PAGE_TIMEOUT` sets the external page budget in seconds (default 15, maximum 300).
+The HTTP response is cancelled at the deadline. The current database read can take up to
+its own statement timeout. If `complete` is false, continue from `--after NEXT_CURSOR` and
+preserve every page's findings. When the report checked zero payments, the cursor is
+unchanged. Repeat without `--after` if it is null. A page marked complete has reached the
+end of the observed data for that page. Writes during reconciliation can change later pages.
 Start a new sweep without a cursor to include newly created payments. Schedule this CLI
 through your existing operator process if periodic reports are needed; no new scheduler
 or infrastructure is installed.

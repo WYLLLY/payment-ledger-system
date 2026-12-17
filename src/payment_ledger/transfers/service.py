@@ -79,15 +79,21 @@ def get_transfer(engine: Engine, owner: UUID, transfer_id: UUID) -> TransferResp
         return TransferResponse.model_validate(row)
 
 
-def list_transfers(engine: Engine, owner: UUID, limit: int, offset: int) -> list[TransferResponse]:
+def list_transfers(
+    engine: Engine, owner: UUID, limit: int, offset: int, *, before_id: UUID | None = None
+) -> list[TransferResponse]:
+    query = TRANSFER_SELECT
+    if before_id is not None:
+        query += (
+            " AND (t.created_at,t.id) < (SELECT created_at,id FROM payment.transfers"
+            " WHERE user_id=:owner AND id=:before_id)"
+        )
+    query += " ORDER BY t.created_at DESC,t.id DESC LIMIT :limit OFFSET :offset"
     with engine.connect() as connection:
         return [
             TransferResponse.model_validate(row)
             for row in connection.execute(
-                text(
-                    TRANSFER_SELECT
-                    + " ORDER BY t.created_at DESC,t.id DESC LIMIT :limit OFFSET :offset"
-                ),
-                {"owner": owner, "limit": limit, "offset": offset},
+                text(query),
+                {"owner": owner, "limit": limit, "offset": offset, "before_id": before_id},
             ).mappings()
         ]

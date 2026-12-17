@@ -32,3 +32,19 @@ def test_openapi_documents_unavailable_response() -> None:
         "/payments",
         "/payments/{payment_id}",
     }
+
+
+def test_openapi_documents_financial_request_errors() -> None:
+    with TestClient(create_app(Settings(db_password=SecretStr("test-only")))) as client:
+        schema = client.get("/openapi.json").json()
+    for path in ("/payments", "/transfers"):
+        responses = schema["paths"][path]["post"]["responses"]
+        for code in ("401", "404", "409", "413", "429", "503"):
+            assert responses[code]["content"]["application/json"]["schema"] == {
+                "$ref": "#/components/schemas/ApiError"
+            }
+        assert responses["422"]["content"]["application/json"]["schema"]["anyOf"] == [
+            {"$ref": "#/components/schemas/ApiError"},
+            {"$ref": "#/components/schemas/RequestValidationFailure"},
+        ]
+        assert "Retry-After" in responses["429"]["headers"]
